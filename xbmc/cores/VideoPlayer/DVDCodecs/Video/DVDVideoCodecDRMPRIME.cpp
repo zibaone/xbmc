@@ -305,6 +305,7 @@ bool CDVDVideoCodecDRMPRIME::Open(CDVDStreamInfo& hints, CDVDCodecOptions& optio
     return false;
 
   m_hints = hints;
+  m_sendPacketErrorLogged = false;
 
   const AVCodecHWConfig* pConfig = FindHWConfig(pCodec);
   if (pConfig && (pConfig->methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX))
@@ -425,7 +426,9 @@ bool CDVDVideoCodecDRMPRIME::AddData(const DemuxPacket& packet)
   {
     CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::{} - av_packet_alloc failed: {}", __FUNCTION__,
               strerror(errno));
-    return false;
+    // Allocation failed (for example ENOMEM): the packet was never handed to
+    // FFmpeg, so drop it rather than asking VideoPlayer to requeue it forever.
+    return true;
   }
 
   avpkt->data = packet.pData;
@@ -449,14 +452,25 @@ bool CDVDVideoCodecDRMPRIME::AddData(const DemuxPacket& packet)
 
   if (ret == AVERROR(EAGAIN))
     return false;
-  else if (ret)
+
+  if (ret)
   {
-    char err[AV_ERROR_MAX_STRING_SIZE] = {};
-    av_strerror(ret, err, AV_ERROR_MAX_STRING_SIZE);
-    CLog::Log(LOGERROR, "CDVDVideoCodecDRMPRIME::{} - send packet failed: {} ({})", __FUNCTION__,
-              err, ret);
-    if (ret != AVERROR_EOF && ret != AVERROR_INVALIDDATA)
-      return false;
+    // Only EAGAIN leaves the packet unconsumed. Consume any other error so
+    // CVideoPlayerVideo::Process() does not requeue the same packet forever.
+    // Log only the first error until a send succeeds or the decoder is reset.
+    if (!m_sendPacketErrorLogged)
+    {
+      m_sendPacketErrorLogged = true;
+      char err[AV_ERROR_MAX_STRING_SIZE] = {};
+      av_strerror(ret, err, AV_ERROR_MAX_STRING_SIZE);
+      CLog::Log(LOGERROR,
+                "CDVDVideoCodecDRMPRIME::{} - send packet failed: {} ({}); consuming packet",
+                __FUNCTION__, err, ret);
+    }
+  }
+  else
+  {
+    m_sendPacketErrorLogged = false;
   }
 
   return true;
@@ -464,6 +478,8 @@ bool CDVDVideoCodecDRMPRIME::AddData(const DemuxPacket& packet)
 
 void CDVDVideoCodecDRMPRIME::Reset()
 {
+  m_sendPacketErrorLogged = false;
+
   if (!m_pCodecContext)
     return;
 
